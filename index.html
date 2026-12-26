@@ -21,12 +21,19 @@ h1 { font-size:22px; margin:0 0 4px }
 svg { width:100%; height:auto; display:block }
 button, label.button { font:inherit; color:var(--ink); background:var(--card);
   border:1px solid var(--grid); border-radius:8px; padding:8px 12px; margin:12px 8px 0 0 }
-input { display:none }
+#import { display:none }
+#hours { font:inherit; width:5em; padding:8px; margin-right:8px; color:var(--ink);
+  background:var(--bg); border:1px solid var(--grid); border-radius:8px }
 </style>
 </head>
 <body>
 <h1>Klokke</h1>
 <div id="status" class="dim"></div>
+<form id="sleep" class="card">
+  <label for="hours">Søvn i natt, timer</label><br>
+  <input id="hours" type="number" inputmode="decimal" min="0.25" max="24" step="0.25" required>
+  <button>Lagre</button>
+</form>
 <div id="cards"></div>
 <button id="export">Lagre sikkerhetskopi</button>
 <label class="button">Hent sikkerhetskopi<input id="import" type="file" accept=".json,application/json"></label>
@@ -34,7 +41,7 @@ input { display:none }
 <script>
 'use strict';
 const KEY = 'klokke';
-const FIELDS = ['r', 'h', 'rhr', 'savg', 'hi', 'lo', 'steps'];
+const FIELDS = ['r', 'h', 'rhr', 'savg', 'pmin', 'pavg', 'steps', 's'];  // s: søvn, tastet inn
 const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
 const save = data => localStorage.setItem(KEY, JSON.stringify(data));
 
@@ -46,6 +53,7 @@ function merge(data, day, values) {
   for (const f of FIELDS) {
     const v = values[f];
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) continue;
+    if (f === 's' && (v === 0 || v > 24)) continue;
     if ((f === 'r' || f === 'h') && old[f] !== undefined) continue;  // morgenmålingen gjelder
     old[f] = v;
     any = true;
@@ -131,8 +139,9 @@ function chart(card, points, last, bars) {
 }
 
 const CARDS = [['r', 'HRV (RMSSD)', 'ms'], ['rhr', 'Hvilepuls', 'slag/min'],
-  ['savg', 'Stress, snitt siste døgn', ''], ['hi', 'Body Battery, topp', ''],
-  ['lo', 'Body Battery, bunn', ''], ['steps', 'Skritt', '']];
+  ['s', 'Søvn', 't'], ['pmin', 'Laveste puls i natt', 'slag/min'],
+  ['pavg', 'Snittpuls i natt', 'slag/min'], ['savg', 'Stress, snitt siste døgn', ''],
+  ['steps', 'Skritt', '']];
 
 function render(data) {
   const cards = document.getElementById('cards');
@@ -150,7 +159,7 @@ function render(data) {
     const card = el(cards, 'div', {class: 'card'});
     el(card, 'div', {class: 'dim'}, title);
     const head = el(card, 'div');
-    el(head, 'span', {class: 'value'}, value.toLocaleString('nb-NO', {maximumFractionDigits: 0}));
+    el(head, 'span', {class: 'value'}, value.toLocaleString('nb-NO', {maximumFractionDigits: field === 's' ? 2 : 0}));
     el(head, 'span', {class: 'dim'}, ` ${unit} · ${dateOf(day)}`);
     if (field === 'r') el(card, 'div', {class: 'dim'}, hrvVerdict(points, last));
     chart(card, points, last, field === 'steps');
@@ -168,6 +177,17 @@ function open() {
   render(data);
 }
 
+document.getElementById('sleep').onsubmit = e => {
+  e.preventDefault();
+  const data = load();
+  const today = Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000);
+  if (merge(data, today, {s: Number(document.getElementById('hours').value)})) {
+    save(data);
+    render(data);
+    document.getElementById('status').textContent = 'Søvn lagret.';
+    e.target.reset();
+  }
+};
 document.getElementById('export').onclick = () => {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(load())], {type: 'application/json'}));
