@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="nb">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Klokke</title>
+<style>
+:root { --bg:#f9f9f7; --card:#fff; --ink:#1a1a19; --dim:#5f5e58; --line:#2a78d6; --grid:#e4e3df }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#121211; --card:#1a1a19; --ink:#f4f4f2; --dim:#a5a49d; --line:#3987e5; --grid:#33332f }
+}
+body { margin:0; padding:16px; background:var(--bg); color:var(--ink);
+       font:15px/1.4 -apple-system, system-ui, sans-serif; max-width:600px; margin-inline:auto }
+h1 { font-size:22px; margin:0 0 4px }
+.card { background:var(--card); border-radius:12px; padding:14px; margin-top:12px }
+.dim { color:var(--dim); font-size:13px }
+.value { font-size:34px; font-weight:600; font-variant-numeric:tabular-nums }
+svg { width:100%; height:auto; display:block }
+button, label.button { font:inherit; color:var(--ink); background:var(--card);
+  border:1px solid var(--grid); border-radius:8px; padding:8px 12px; margin:12px 8px 0 0 }
+input { display:none }
+</style>
+</head>
+<body>
+<h1>Klokke</h1>
+<div id="status" class="dim"></div>
+<div id="cards"></div>
+<button id="export">Lagre sikkerhetskopi</button>
+<label class="button">Hent sikkerhetskopi<input id="import" type="file" accept=".json,application/json"></label>
+<button id="wipe">Slett alt</button>
+<script>
+'use strict';
+const KEY = 'klokke';
+const FIELDS = ['r', 'h', 'rhr', 'savg', 'hi', 'lo', 'steps'];
+const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
+const save = data => localStorage.setItem(KEY, JSON.stringify(data));
+
+// Bare tall slipper inn, fra både QR-koden og sikkerhetskopien.
+function merge(data, day, values) {
+  if (!(Number.isInteger(day) && day > 15000 && day < 60000)) return false;
+  const old = data[day] || {};
+  let any = false;
+  for (const f of FIELDS) {
+    const v = values[f];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) continue;
+    if ((f === 'r' || f === 'h') && old[f] !== undefined) continue;  // morgenmålingen gjelder
+    old[f] = v;
+    any = true;
+  }
+  if (any) data[day] = old;
+  return any;
+}
+
+// "#v1;dag,rmssd,puls,hvilepuls,stress,bbtopp,bbbunn,skritt;..."
+function readHash(data) {
+  const parts = location.hash.slice(1).split(';');
+  if (parts.shift() !== 'v1') return 0;
+  let days = 0;
+  for (const part of parts) {
+    const [day, ...rest] = part.split(',');
+    const values = {};
+    FIELDS.forEach((f, i) => { if (rest[i]) values[f] = Number(rest[i]); });
+    if (merge(data, Number(day), values)) days++;
+  }
+  return days;
+}
+
+const dateOf = day => new Date(day * 86400000)
+  .toLocaleDateString('nb-NO', {day: 'numeric', month: 'short', timeZone: 'UTC'});
+const series = (data, f) => Object.keys(data).map(Number).sort((a, b) => a - b)
+  .filter(d => data[d][f] !== undefined).map(d => [d, data[d][f]]);
+const mean = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
+
+// Samme regel som i PC-analysen: 7 dager mot de 60 før, ±0,5 SD på ln(RMSSD).
+function hrvVerdict(points, today) {
+  const logs = (from, to) => points.filter(([d, v]) => d > today - to && d <= today - from && v > 0)
+    .map(([, v]) => Math.log(v));
+  const week = logs(0, 7), base = logs(7, 67);
+  if (week.length < 3 || base.length < 14)
+    return `Bygger grunnlag: ${base.length} av 14 målinger eldre enn en uke.`;
+  const mid = mean(base);
+  const sd = Math.sqrt(base.reduce((s, x) => s + (x - mid) ** 2, 0) / (base.length - 1));
+  const now = mean(week);
+  const range = `Normalområde ${Math.round(Math.exp(mid - sd / 2))}–${Math.round(Math.exp(mid + sd / 2))} ms.`;
+  const word = now < mid - sd ? 'Klart under normalen. Ta det rolig.'
+    : now < mid - sd / 2 ? 'Under normalen. Vurder en lettere dag.'
+    : now > mid + sd / 2 ? 'Over normalen.' : 'Innenfor normalen.';
+  return `Snitt 7 dager: ${Math.round(Math.exp(now))} ms. ${word} ${range}`;
+}
+
+const el = (parent, tag, attrs = {}, text) => {
+  const svg = ['svg', 'line', 'circle', 'polyline', 'rect', 'text'].includes(tag);
+  const node = svg ? document.createElementNS('http://www.w3.org/2000/svg', tag)
+    : document.createElement(tag);
+  for (const k in attrs) node.setAttribute(k, attrs[k]);
+  if (text !== undefined) node.textContent = text;
+  return parent.appendChild(node);
+};
+
+// Siste 30 dager. Stolper starter på null, linjer følger verdiområdet.
+function chart(card, points, last, bars) {
+  const first = last - 29;
+  const shown = points.filter(([d]) => d >= first);
+  if (!shown.length) return;
+  const values = shown.map(p => p[1]);
+  const top = Math.max(...values), bottom = bars ? 0 : Math.min(...values);
+  const pad = bars ? 0 : Math.max((top - bottom) * 0.1, 1);
+  const lo = bottom - pad, hi = top + pad || 1;
+  const x = d => 34 + (d - first) * (320 / 29);
+  const y = v => 100 - (v - lo) / (hi - lo) * 92;
+  const svg = el(card, 'svg', {viewBox: '0 0 360 120', role: 'img'});
+  for (const v of [bottom, top]) {
+    el(svg, 'line', {x1: 30, x2: 358, y1: y(v), y2: y(v), stroke: 'var(--grid)'});
+    el(svg, 'text', {x: 26, y: y(v) + 4, 'text-anchor': 'end', fill: 'var(--dim)', 'font-size': 10},
+      v >= 10000 ? Math.round(v / 1000) + 'k' : Math.round(v));
+  }
+  if (bars) {
+    for (const [d, v] of shown)
+      el(svg, 'rect', {x: x(d) - 4, y: y(v), width: 8, height: Math.max(100 - y(v), 1),
+        rx: 2, fill: 'var(--line)'});
+  } else {
+    el(svg, 'polyline', {points: shown.map(([d, v]) => `${x(d)},${y(v)}`).join(' '),
+      fill: 'none', stroke: 'var(--line)', 'stroke-width': 2});
+    for (const [d, v] of shown) el(svg, 'circle', {cx: x(d), cy: y(v), r: 3, fill: 'var(--line)'});
+  }
+  for (const [d, anchor] of [[first, 'start'], [last, 'end']])
+    el(svg, 'text', {x: x(d), y: 115, 'text-anchor': anchor, fill: 'var(--dim)', 'font-size': 10}, dateOf(d));
+}
+
+const CARDS = [['r', 'HRV (RMSSD)', 'ms'], ['rhr', 'Hvilepuls', 'slag/min'],
+  ['savg', 'Stress, snitt siste døgn', ''], ['hi', 'Body Battery, topp', ''],
+  ['lo', 'Body Battery, bunn', ''], ['steps', 'Skritt', '']];
+
+function render(data) {
+  const cards = document.getElementById('cards');
+  cards.textContent = '';
+  const days = Object.keys(data).map(Number);
+  if (!days.length) {
+    el(cards, 'div', {class: 'card'}, 'Ingen data ennå. Gjør en HRV-måling på klokka og skann koden.');
+    return;
+  }
+  const last = Math.max(...days);
+  for (const [field, title, unit] of CARDS) {
+    const points = series(data, field);
+    if (!points.length) continue;
+    const [day, value] = points[points.length - 1];
+    const card = el(cards, 'div', {class: 'card'});
+    el(card, 'div', {class: 'dim'}, title);
+    const head = el(card, 'div');
+    el(head, 'span', {class: 'value'}, value.toLocaleString('nb-NO', {maximumFractionDigits: 0}));
+    el(head, 'span', {class: 'dim'}, ` ${unit} · ${dateOf(day)}`);
+    if (field === 'r') el(card, 'div', {class: 'dim'}, hrvVerdict(points, last));
+    chart(card, points, last, field === 'steps');
+  }
+}
+
+function open() {
+  const data = load();
+  const added = readHash(data);
+  if (added) {
+    save(data);
+    history.replaceState(null, '', location.pathname);  // tallene ut av adresselinja
+    document.getElementById('status').textContent = `Lagret ${added} ${added === 1 ? 'dag' : 'dager'}.`;
+  }
+  render(data);
+}
+
+document.getElementById('export').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(load())], {type: 'application/json'}));
+  a.download = 'klokke.json';
+  a.click();
+};
+document.getElementById('import').onchange = async e => {
+  try {
+    const data = load();
+    for (const [day, values] of Object.entries(JSON.parse(await e.target.files[0].text())))
+      merge(data, Number(day), values);
+    save(data);
+    render(data);
+  } catch {
+    document.getElementById('status').textContent = 'Fila kunne ikke leses.';
+  }
+  e.target.value = '';
+};
+document.getElementById('wipe').onclick = () => {
+  if (confirm('Slette alle målinger på denne telefonen?')) {
+    localStorage.removeItem(KEY);
+    render({});
+  }
+};
+addEventListener('hashchange', open);
+open();
+</script>
+</body>
+</html>
